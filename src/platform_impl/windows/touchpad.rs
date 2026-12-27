@@ -3,9 +3,11 @@
 //! This module opts in only when the full Windows 11 pointer-history and
 //! Interaction Context path is available. That leaves the ordinary wheel path
 //! intact on older Windows versions and systems with missing entry points.
+//! The implementation builds on Microsoft's Precision Touchpad sample and
+//! rust-windowing/winit#4732 and #4859.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
@@ -28,6 +30,7 @@ use windows_sys::Win32::UI::InteractionContext::{
     HINTERACTIONCONTEXT, INTERACTION_CONFIGURATION_FLAG_MANIPULATION,
     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X,
     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y,
+    INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING,
     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA,
     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X,
     INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y, INTERACTION_CONTEXT_CONFIGURATION,
@@ -37,8 +40,8 @@ use windows_sys::Win32::UI::InteractionContext::{
     INTERACTION_FLAG_INERTIA, INTERACTION_ID_MANIPULATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostMessageW, RegisterWindowMessageW, SetTimer, PT_TOUCHPAD, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE,
+    KillTimer, PostMessageW, RegisterWindowMessageW, SetTimer, PT_TOUCHPAD,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
 };
 
 use crate::dpi::PhysicalPosition;
@@ -75,11 +78,16 @@ const POINTER_FRAME_HISTORY_ORDINAL: usize = 2694;
 const REGISTER_TOUCHPAD_WINDOW_ORDINAL: usize = 2689;
 const REGISTER_TOUCHPAD_THREAD_ORDINAL: usize = 2688;
 const PROCESS_POINTER_FRAMES2_ORDINAL: usize = 2507;
+const REPORT_WINDOW_CONTENT_INERTIA_ORDINAL: usize = 2695;
+// These WM_* values are present in Winuser.h but not in windows-sys 0.52.
+const WM_STOPINERTIA: u32 = 0x023b;
+const WM_ENDINERTIA: u32 = 0x023c;
 const INERTIA_TIMER_INTERVAL_MS: u32 = 15;
 const MAX_POINTER_INFO_COUNT: usize = 16_384;
 const WINDOWS_PATH_BUFFER_LEN: usize = 32_768;
 
 static NEXT_INERTIA_TIMER_ID: AtomicUsize = AtomicUsize::new(1);
+static NATIVE_INPUT_LOGGED: OnceLock<()> = OnceLock::new();
 
 thread_local! {
     static INERTIA_TIMER_WINDOWS: RefCell<HashMap<usize, HWND>> = RefCell::new(HashMap::new());
@@ -209,8 +217,14 @@ impl Touchpad {
     /// returns an inert value so the caller can keep normal wheel handling.
     pub(super) fn new(hwnd: HWND, timer_target_hwnd: HWND) -> Self {
         let get_pointer_type = get_pointer_type_lookup();
-        Self::try_new(hwnd, timer_target_hwnd, get_pointer_type)
-            .unwrap_or_else(|| Self::disabled(hwnd, timer_target_hwnd, get_pointer_type))
+        let touchpad = Self::try_new(hwnd, timer_target_hwnd, get_pointer_type);
+        if NATIVE_INPUT_LOGGED.set(()).is_ok() {
+            tracing::info!(
+                native_input_enabled = touchpad.is_some(),
+                "Windows native Precision Touchpad input"
+            );
+        }
+        touchpad.unwrap_or_else(|| Self::disabled(hwnd, timer_target_hwnd, get_pointer_type))
     }
 
     fn try_new(
@@ -250,6 +264,7 @@ impl Touchpad {
             enable: INTERACTION_CONFIGURATION_FLAG_MANIPULATION
                 | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X
                 | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y
+                | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING
                 | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA
                 | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_X
                 | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_RAILS_Y,
@@ -351,21 +366,29 @@ impl Touchpad {
         message: u32,
         wparam: usize,
     ) -> PointerMessageResult {
-        if hwnd != self.hwnd || !matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP)
+        if hwnd != self.hwnd
+            || !matches!(
+                message,
+                WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED
+            )
         {
             return PointerMessageResult::NotTouchpad;
         }
 
-        let Some(get_pointer_type) = self.get_pointer_type else {
-            return PointerMessageResult::NotTouchpad;
-        };
-
         let pointer_id = (wparam as u32) & 0xffff;
-        let mut pointer_type = 0;
-        if unsafe { get_pointer_type(pointer_id, &mut pointer_type) } == 0
-            || pointer_type != PT_TOUCHPAD
-        {
+        let known_touchpad_pointer = self.fingers.active_pointers.contains(&pointer_id);
+        let is_touchpad = known_touchpad_pointer
+            || self.get_pointer_type.is_some_and(|get_pointer_type| {
+                let mut pointer_type = 0;
+                (unsafe { get_pointer_type(pointer_id, &mut pointer_type) }) != 0
+                    && pointer_type == PT_TOUCHPAD
+            });
+        if !is_touchpad {
             return PointerMessageResult::NotTouchpad;
+        }
+
+        if message == WM_POINTERCAPTURECHANGED {
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         }
 
         let (Some(get_pointer_frame_history), Some(interaction)) =
@@ -488,6 +511,21 @@ impl Touchpad {
         Some(self.take_interaction_events())
     }
 
+    /// Stops native scroll motion when Windows says the user interrupted
+    /// content inertia with a touchpad action.
+    pub(super) fn handle_inertia_message(&mut self, message: u32) -> Option<Vec<WindowEvent>> {
+        if !self.registered {
+            return None;
+        }
+        match message {
+            WM_STOPINERTIA | WM_ENDINERTIA => {
+                self.cancel_momentum();
+                Some(self.take_interaction_events())
+            },
+            _ => None,
+        }
+    }
+
     /// The most recently observed number of active touchpad contacts.
     pub(super) fn contact_count(&self) -> Option<usize> {
         self.fingers.contact_count
@@ -595,6 +633,7 @@ impl Drop for Touchpad {
 #[derive(Default)]
 struct FingerScrollState {
     contact_count: Option<usize>,
+    active_pointers: HashSet<u32>,
 }
 
 impl FingerScrollState {
@@ -603,8 +642,8 @@ impl FingerScrollState {
     fn update_frame(&mut self, frame: &[POINTER_TOUCH_INFO]) -> bool {
         let cancelled =
             frame.iter().any(|info| info.pointerInfo.pointerFlags & POINTER_FLAG_CANCELED != 0);
-        self.contact_count = Some(if cancelled {
-            0
+        self.active_pointers = if cancelled {
+            HashSet::new()
         } else {
             frame
                 .iter()
@@ -612,13 +651,16 @@ impl FingerScrollState {
                     let flags = info.pointerInfo.pointerFlags;
                     flags & POINTER_FLAG_INCONTACT != 0 && flags & POINTER_FLAG_UP == 0
                 })
-                .count()
-        });
+                .map(|info| info.pointerInfo.pointerId)
+                .collect()
+        };
+        self.contact_count = Some(self.active_pointers.len());
         cancelled
     }
 
     fn cancel(&mut self) {
         self.contact_count = Some(0);
+        self.active_pointers.clear();
     }
 }
 
@@ -669,6 +711,7 @@ struct InteractionOutput {
     events: Vec<WindowEvent>,
     finger_active: bool,
     momentum_active: bool,
+    pinch_active: bool,
     inertia_timer: usize,
     inertia_timer_failed: bool,
 }
@@ -684,7 +727,46 @@ impl InteractionOutput {
             f64::from(manipulation.delta.translationX),
             f64::from(manipulation.delta.translationY),
         );
+        self.on_pinch_output(flags, f64::from(manipulation.delta.scale));
         self.on_manipulation_output(flags, delta);
+    }
+
+    fn on_pinch_output(&mut self, flags: u32, scale: f64) {
+        if flags & INTERACTION_FLAG_CANCEL != 0 {
+            self.end_pinch(TouchPhase::Cancelled);
+            return;
+        }
+
+        // Interaction Context reports scale as a multiplicative factor. Winit
+        // expresses pinch magnification logarithmically, matching macOS and
+        // egui-winit's exp(delta) zoom conversion.
+        if flags & INTERACTION_FLAG_INERTIA == 0
+            && scale.is_finite()
+            && scale > 0.0
+            && (scale - 1.0).abs() > f64::from(f32::EPSILON)
+        {
+            self.events.push(WindowEvent::PinchGesture {
+                device_id: DeviceId::dummy(),
+                delta: scale.ln(),
+                phase: if self.pinch_active { TouchPhase::Moved } else { TouchPhase::Started },
+            });
+            self.pinch_active = true;
+        }
+
+        if flags & (INTERACTION_FLAG_INERTIA | INTERACTION_FLAG_END) != 0 {
+            self.end_pinch(TouchPhase::Ended);
+        }
+    }
+
+    fn end_pinch(&mut self, phase: TouchPhase) {
+        if self.pinch_active {
+            self.events.push(WindowEvent::PinchGesture {
+                device_id: DeviceId::dummy(),
+                delta: 0.0,
+                phase,
+            });
+            self.pinch_active = false;
+        }
     }
 
     fn on_manipulation_output(&mut self, flags: u32, delta: PhysicalPosition<f64>) {
@@ -697,6 +779,7 @@ impl InteractionOutput {
                 self.push_momentum(PhysicalPosition::new(0.0, 0.0), TouchPhase::Cancelled);
                 self.momentum_active = false;
             }
+            self.end_pinch(TouchPhase::Cancelled);
             self.stop_inertia_reporting();
             return;
         }
@@ -794,6 +877,7 @@ impl InteractionOutput {
             self.push_momentum(PhysicalPosition::new(0.0, 0.0), TouchPhase::Cancelled);
             self.momentum_active = false;
         }
+        self.end_pinch(TouchPhase::Cancelled);
         self.stop_inertia_reporting();
     }
 
@@ -970,7 +1054,7 @@ fn interaction_functions_lookup() -> Option<InteractionFunctions> {
     let process_pointer_frames = ninput_proc(PROCESS_POINTER_FRAMES2_ORDINAL as *const u8)?;
     let process_inertia = ninput_proc(b"ProcessInertiaInteractionContext\0".as_ptr())?;
     let stop = ninput_proc(b"StopInteractionContext\0".as_ptr())?;
-    let report_inertia = user32_proc(b"ReportWindowContentInertia\0".as_ptr())?;
+    let report_inertia = user32_proc(REPORT_WINDOW_CONTENT_INERTIA_ORDINAL as *const u8)?;
 
     Some(unsafe {
         InteractionFunctions {
@@ -1003,6 +1087,8 @@ fn interaction_functions_lookup() -> Option<InteractionFunctions> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
         inertia_timer_message, next_inertia_timer_id, scroll_source_for_device_type,
         should_suppress_primary_click_for, wide_paths_equal_ignore_ascii_case, FingerScrollState,
@@ -1154,14 +1240,54 @@ mod tests {
     #[test]
     fn contact_state_counts_only_active_touchpad_contacts() {
         let mut fingers = FingerScrollState::default();
-        assert!(!fingers.update_frame(&[
-            pointer_info(super::POINTER_FLAG_INCONTACT),
-            pointer_info(super::POINTER_FLAG_INCONTACT),
-            pointer_info(super::POINTER_FLAG_UP),
-        ]));
+        let mut first = pointer_info(super::POINTER_FLAG_INCONTACT);
+        first.pointerInfo.pointerId = 10;
+        let mut second = pointer_info(super::POINTER_FLAG_INCONTACT);
+        second.pointerInfo.pointerId = 11;
+        let mut lifted = pointer_info(super::POINTER_FLAG_UP);
+        lifted.pointerInfo.pointerId = 12;
+        assert!(!fingers.update_frame(&[first, second, lifted]));
         assert_eq!(fingers.contact_count, Some(2));
+        assert_eq!(fingers.active_pointers, HashSet::from([10, 11]));
         assert!(fingers.update_frame(&[pointer_info(super::POINTER_FLAG_CANCELED)]));
         assert_eq!(fingers.contact_count, Some(0));
+        assert!(fingers.active_pointers.is_empty());
+    }
+
+    #[test]
+    fn pinch_scale_is_forwarded_as_logarithmic_magnification() {
+        let mut output = InteractionOutput::default();
+        output.on_pinch_output(0, 1.2);
+        output.on_pinch_output(0, 0.8);
+        output.on_pinch_output(super::INTERACTION_FLAG_END, 1.0);
+
+        assert!(matches!(
+            output.events.as_slice(),
+            [
+                super::WindowEvent::PinchGesture {
+                    delta: first,
+                    phase: TouchPhase::Started,
+                    ..
+                },
+                super::WindowEvent::PinchGesture {
+                    delta: second,
+                    phase: TouchPhase::Moved,
+                    ..
+                },
+                super::WindowEvent::PinchGesture {
+                    delta: 0.0,
+                    phase: TouchPhase::Ended,
+                    ..
+                }
+            ] if (*first - 1.2f64.ln()).abs() < 1e-12 && (*second - 0.8f64.ln()).abs() < 1e-12
+        ));
+    }
+
+    #[test]
+    fn inertia_messages_are_the_documented_system_messages() {
+        assert_eq!(super::REPORT_WINDOW_CONTENT_INERTIA_ORDINAL, 2695);
+        assert_eq!(super::WM_STOPINERTIA, 0x023b);
+        assert_eq!(super::WM_ENDINERTIA, 0x023c);
     }
 
     #[test]
